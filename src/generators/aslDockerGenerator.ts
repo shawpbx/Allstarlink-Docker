@@ -51,6 +51,40 @@ export function generateValidationChecks(cfg: AslConfig): ValidationCheck[] {
     });
   }
 
+  if (cfg.enableAllmon3) {
+    checks.push({
+      id: 'apache-allmon3',
+      severity: 'ok',
+      title: `Apache2 + Allmon3 on port ${cfg.allmon3Port}`,
+      detail: `Apache2 proxies /allmon3/ and WebSockets (:16080) on TCP ${cfg.allmon3Port}.`,
+    });
+  }
+
+  if (cfg.enableDvswitch) {
+    const bridgeTarget =
+      cfg.channelDriver === 'usrp'
+        ? node
+        : sanitizeToken(cfg.dvswitchBridgeNode, '1999');
+    checks.push({
+      id: 'dvswitch-enabled',
+      severity: 'ok',
+      title: `DVSwitch ${cfg.dvswitchMode} bridge enabled`,
+      detail: `Installs Analog_Bridge + MMDVM_Bridge wired to ASL node ${bridgeTarget} over USRP UDP ${cfg.usrpRxPort}/${cfg.usrpTxPort}.`,
+    });
+
+    if (
+      cfg.dvswitchPassword.includes('YOUR_') ||
+      cfg.dvswitchDmrId === '3100001'
+    ) {
+      checks.push({
+        id: 'dvswitch-creds',
+        severity: 'action',
+        title: 'Set your DMR ID & hotspot password',
+        detail: 'Replace the sample DMR ID (3100001) and BrandMeister/TGIF password before connecting DVSwitch.',
+      });
+    }
+  }
+
   if (cfg.channelDriver === 'dahdi-pseudo' && !cfg.useHostDahdi) {
     checks.push({
       id: 'dahdi-required',
@@ -69,7 +103,7 @@ export function generateValidationChecks(cfg: AslConfig): ValidationCheck[] {
     checks.push({
       id: 'timerfd-only',
       severity: 'ok',
-      title: 'Pure userspace timing (res_timing_timerfd)',
+      title: 'Userspace timing (res_timing_timerfd)',
       detail: 'Configured without host DAHDI kernel modules; uses timerfd timing for Asterisk 20 / ASL3.',
     });
   }
@@ -84,21 +118,12 @@ export function generateValidationChecks(cfg: AslConfig): ValidationCheck[] {
     });
   }
 
-  if (cfg.networkMode === 'bridge') {
-    checks.push({
-      id: 'nat-forward',
-      severity: 'ok',
-      title: 'Explicit UDP port mapping active',
-      detail: `Forward UDP ${cfg.iaxPort} on your router/firewall to the Docker host for inbound AllStarLink node connections.`,
-    });
-  }
-
   if (cfg.enableAllmon3 && (cfg.allmon3Password.includes('ChangeMe') || cfg.amiSecret.includes('change_me'))) {
     checks.push({
       id: 'allmon-creds',
       severity: 'warn',
       title: 'Default Allmon3 / AMI credentials',
-      detail: 'Change the Allmon3 login password and AMI secret before exposing port ' + cfg.allmon3Port + ' beyond localhost.',
+      detail: `Change the Allmon3 login password and AMI secret before exposing port ${cfg.allmon3Port} beyond your LAN.`,
     });
   }
 
@@ -114,9 +139,27 @@ export function generateBundleFiles(cfg: AslConfig): GeneratedFile[] {
   const pl = sanitizeToken(cfg.plTone, '100.0');
   const amiSecret = sanitizeToken(cfg.amiSecret, 'asl3_ami_secret');
   const allmonUser = sanitizeToken(cfg.allmon3User, 'admin');
-  const allmonPass = sanitizeToken(cfg.allmon3Password, 'ChangeMeAllmon3!');
   const tz = sanitizeToken(cfg.timezone, 'UTC');
   const isUsb = cfg.channelDriver === 'simpleusb' || cfg.channelDriver === 'usbradio';
+
+  const bridgeNode = sanitizeToken(cfg.dvswitchBridgeNode, '1999');
+  const needsDualBridgeNode =
+    cfg.enableDvswitch && cfg.channelDriver !== 'usrp' && bridgeNode !== node;
+  const usesUsrp = cfg.channelDriver === 'usrp' || cfg.enableDvswitch;
+  const usrpHost = sanitizeToken(cfg.usrpHost, '127.0.0.1');
+
+  const dmrId = sanitizeToken(cfg.dvswitchDmrId, '3100001');
+  const talkgroup = sanitizeToken(cfg.dvswitchTalkgroup, '3100');
+  const dmrServer = sanitizeToken(
+    cfg.dvswitchServerHost,
+    '3103.master.brandmeister.network'
+  );
+  const dmrPassword = sanitizeToken(
+    cfg.dvswitchPassword,
+    'YOUR_BM_HOTSPOT_PASSWORD'
+  );
+
+  const needsSupervisor = cfg.enableAllmon3 || cfg.enableDvswitch;
 
   const files: GeneratedFile[] = [];
 
@@ -124,23 +167,52 @@ export function generateBundleFiles(cfg: AslConfig): GeneratedFile[] {
   const extraAptPackages = [
     'asl3-asterisk',
     'asl3-menu',
-    ...(cfg.enableAllmon3 ? ['allmon3', 'apache2', 'supervisor'] : []),
+    ...(cfg.enableAllmon3 ? ['allmon3', 'apache2'] : []),
+    ...(needsSupervisor ? ['supervisor'] : []),
   ].join(' \\\n    ');
+
+  const dvswitchInstallBlock = cfg.enableDvswitch
+    ? `
+# 4. Install DVSwitch Server (Analog_Bridge + MMDVM_Bridge + md380-emu)
+RUN curl -fsSL http://dvswitch.org/bookworm -o /tmp/dvswitch-bookworm \\
+    && chmod +x /tmp/dvswitch-bookworm \\
+    && /tmp/dvswitch-bookworm \\
+    && rm -f /tmp/dvswitch-bookworm \\
+    && printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d \\
+    && chmod +x /usr/sbin/policy-rc.d \\
+    && apt-get update \\
+    && apt-get install -y --no-install-recommends dvswitch-server \\
+    && rm -f /usr/sbin/policy-rc.d \\
+    && rm -rf /var/lib/apt/lists/*
+`
+    : '';
 
   const apacheSetupBlock = cfg.enableAllmon3
     ? `
-# 4. Configure Apache2 reverse proxy for Allmon3 on port ${cfg.allmon3Port}
-RUN a2enmod proxy_http proxy_wstunnel rewrite \\
-    && a2enconf allmon3 \\
+# Configure Apache2 reverse proxy for Allmon3 on port ${cfg.allmon3Port}
+RUN a2enmod proxy proxy_http proxy_wstunnel rewrite headers \\
+    && ([ -f /etc/apache2/conf-available/allmon3.conf ] && a2enconf allmon3 || true) \\
+    && echo "ServerName localhost" > /etc/apache2/conf-available/servername.conf \\
+    && a2enconf servername \\
     && sed -i "s/Listen 80/Listen ${cfg.allmon3Port}/g" /etc/apache2/ports.conf \\
     && sed -i "s/<VirtualHost \\*:80>/<VirtualHost *:${cfg.allmon3Port}>/g" /etc/apache2/sites-available/000-default.conf \\
     && sed -i "s|</VirtualHost>|    RedirectMatch ^/\\$ /allmon3/\\n</VirtualHost>|" /etc/apache2/sites-available/000-default.conf \\
-    && mkdir -p /var/run/apache2 /var/log/apache2
+    && mkdir -p /var/run/apache2 /var/log/apache2 \\
+    && apache2ctl -t
+`
+    : '';
+
+  const dvswitchStageBlock = cfg.enableDvswitch
+    ? `RUN mkdir -p /opt/asl-defaults/dvswitch /opt/dvswitch-config /var/log/dvswitch /var/log/mmdvm \\
+    && ([ -f /opt/Analog_Bridge/Analog_Bridge.ini ] && cp /opt/Analog_Bridge/Analog_Bridge.ini /opt/asl-defaults/dvswitch/ || true) \\
+    && ([ -f /opt/MMDVM_Bridge/MMDVM_Bridge.ini ] && cp /opt/MMDVM_Bridge/MMDVM_Bridge.ini /opt/asl-defaults/dvswitch/ || true) \\
+    && ([ -f /opt/MMDVM_Bridge/DVSwitch.ini ] && cp /opt/MMDVM_Bridge/DVSwitch.ini /opt/asl-defaults/dvswitch/ || true)
+COPY config/dvswitch/ /opt/asl-defaults/dvswitch/
 `
     : '';
 
   const dockerfile = `# AllStarLink 3 (ASL3) Container Image
-# Base: Debian 12 (Bookworm) with official repo.allstarlink.org packages
+# Base: Debian 12 (Bookworm) with official repo.allstarlink.org packages${cfg.enableDvswitch ? ' + DVSwitch Server' : ''}
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \\
@@ -170,7 +242,7 @@ RUN curl -fsSL https://repo.allstarlink.org/public/asl-apt-repos.deb12_all.deb -
     && dpkg -i /tmp/asl-apt-repos.deb \\
     && rm -f /tmp/asl-apt-repos.deb
 
-# 3. Prevent Debian post-install scripts from calling systemd inside Docker build
+# 3. Install ASL3 (using policy-rc.d so systemd post-install scripts stay container-safe)
 RUN printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d \\
     && chmod +x /usr/sbin/policy-rc.d \\
     && apt-get update \\
@@ -178,17 +250,16 @@ RUN printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d \\
     ${extraAptPackages} \\
     && rm -f /usr/sbin/policy-rc.d \\
     && rm -rf /var/lib/apt/lists/*
-${apacheSetupBlock}
-# 5. Preserve package defaults, then overlay custom ASL3 configs so mounted volumes auto-seed cleanly
+${dvswitchInstallBlock}${apacheSetupBlock}
+# Preserve package defaults, then overlay custom ASL3 configs so mounted volumes auto-seed cleanly
 RUN mkdir -p /opt/asl-defaults/asterisk /opt/asl-defaults/allmon3 /var/run/asterisk /var/log/asterisk \\
     && cp -a /etc/asterisk/. /opt/asl-defaults/asterisk/ \\
     && ([ -d /etc/allmon3 ] && cp -a /etc/allmon3/. /opt/asl-defaults/allmon3/ || true)
 COPY config/asterisk/ /opt/asl-defaults/asterisk/
-${cfg.enableAllmon3 ? 'COPY config/allmon3/ /opt/asl-defaults/allmon3/\nCOPY supervisord.conf /etc/supervisor/conf.d/asl3.conf\n' : ''}
-COPY entrypoint.sh /entrypoint.sh
+${cfg.enableAllmon3 ? 'COPY config/allmon3/ /opt/asl-defaults/allmon3/\n' : ''}${dvswitchStageBlock}${needsSupervisor ? 'COPY supervisord.conf /etc/supervisor/supervisord.conf\n' : ''}COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-EXPOSE ${cfg.iaxPort}/udp${cfg.enableAllmon3 ? ` ${cfg.allmon3Port}/tcp` : ''}${cfg.enableEchoLink ? ' 5198/udp 5199/udp 5200/tcp' : ''}${cfg.channelDriver === 'usrp' ? ` ${cfg.usrpRxPort}/udp ${cfg.usrpTxPort}/udp` : ''}
+EXPOSE ${cfg.iaxPort}/udp${cfg.enableAllmon3 ? ` ${cfg.allmon3Port}/tcp` : ''}${cfg.enableEchoLink ? ' 5198/udp 5199/udp 5200/tcp' : ''}${usesUsrp ? ` ${cfg.usrpRxPort}/udp ${cfg.usrpTxPort}/udp` : ''}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \\
     CMD asterisk -rx "core show uptime" >/dev/null 2>&1 || exit 1
@@ -199,7 +270,7 @@ ENTRYPOINT ["/entrypoint.sh"]
   files.push({
     path: 'Dockerfile',
     language: 'dockerfile',
-    description: 'Debian 12 image installing official ASL3 packages without systemd build failures.',
+    description: `Debian 12 image with ASL3${cfg.enableAllmon3 ? ', Apache2 + Allmon3' : ''}${cfg.enableDvswitch ? ', and DVSwitch Server' : ''}.`,
     content: dockerfile,
   });
 
@@ -220,7 +291,7 @@ ENTRYPOINT ["/entrypoint.sh"]
             ? `\n      - "5198:5198/udp"\n      - "5199:5199/udp"\n      - "5200:5200/tcp"`
             : ''
         }${
-          cfg.channelDriver === 'usrp'
+          cfg.channelDriver === 'usrp' && !cfg.enableDvswitch
             ? `\n      - "${cfg.usrpRxPort}:${cfg.usrpRxPort}/udp"\n      - "${cfg.usrpTxPort}:${cfg.usrpTxPort}/udp"`
             : ''
         }`;
@@ -276,6 +347,8 @@ ${devicesBlock}
 ${usbCgroupBlock ? usbCgroupBlock + '\n' : ''}    volumes:
       - ./data/asterisk:/etc/asterisk${
         cfg.enableAllmon3 ? `\n      - ./data/allmon3:/etc/allmon3` : ''
+      }${
+        cfg.enableDvswitch ? `\n      - ./data/dvswitch:/opt/dvswitch-config` : ''
       }
       - ./data/custom-sounds:/var/lib/asterisk/sounds/custom
       - ./logs:/var/log/asterisk
@@ -284,7 +357,7 @@ ${usbCgroupBlock ? usbCgroupBlock + '\n' : ''}    volumes:
   files.push({
     path: 'docker-compose.yml',
     language: 'yaml',
-    description: 'Compose definition with real-time audio ulimits, persistent volumes, and device/port rules.',
+    description: 'Compose definition with real-time audio ulimits, persistent volumes, and port mappings.',
     content: compose,
   });
 
@@ -295,6 +368,7 @@ set -euo pipefail
 echo "[ASL3-Docker] Booting AllStarLink 3 Node ${node} (${callsign})"
 
 mkdir -p /etc/asterisk /var/lib/asterisk/sounds/custom /var/log/asterisk /var/run/asterisk /var/spool/asterisk
+rm -f /var/run/asterisk/*.pid /var/run/supervisord.pid
 
 # Seed Asterisk configuration on first run (or when FORCE_OVERWRITE_CONFIG=true)
 if [ "\${FORCE_OVERWRITE_CONFIG:-false}" = "true" ] || [ ! -f /etc/asterisk/rpt.conf ]; then
@@ -304,17 +378,31 @@ fi
 ${
   cfg.enableAllmon3
     ? `
-mkdir -p /etc/allmon3
+mkdir -p /etc/allmon3 /var/run/apache2 /var/lock/apache2 /var/log/apache2
+rm -f /var/run/apache2/*.pid
 if [ "\${FORCE_OVERWRITE_CONFIG:-false}" = "true" ] || [ ! -f /etc/allmon3/allmon3.ini ]; then
   echo "[ASL3-Docker] Seeding /etc/allmon3 from /opt/asl-defaults/allmon3..."
   cp -a /opt/asl-defaults/allmon3/. /etc/allmon3/
-fi
-if [ -f /etc/allmon3/users.htpasswd ] && command -v allmon3-passwd >/dev/null 2>&1; then
-  true
+elif [ ! -f /etc/allmon3/web.ini ] && [ -f /opt/asl-defaults/allmon3/web.ini ]; then
+  echo "[ASL3-Docker] Restoring missing /etc/allmon3/web.ini..."
+  cp -a /opt/asl-defaults/allmon3/web.ini /etc/allmon3/web.ini
 fi
 `
     : ''
-}
+}${
+    cfg.enableDvswitch
+      ? `
+mkdir -p /opt/dvswitch-config /var/log/dvswitch /var/log/mmdvm
+if [ "\${FORCE_OVERWRITE_CONFIG:-false}" = "true" ] || [ ! -f /opt/dvswitch-config/Analog_Bridge.ini ]; then
+  echo "[ASL3-Docker] Seeding /opt/dvswitch-config from /opt/asl-defaults/dvswitch..."
+  cp -a /opt/asl-defaults/dvswitch/. /opt/dvswitch-config/
+fi
+ln -sf /opt/dvswitch-config/Analog_Bridge.ini /opt/Analog_Bridge/Analog_Bridge.ini
+ln -sf /opt/dvswitch-config/MMDVM_Bridge.ini /opt/MMDVM_Bridge/MMDVM_Bridge.ini
+ln -sf /opt/dvswitch-config/DVSwitch.ini /opt/MMDVM_Bridge/DVSwitch.ini
+`
+      : ''
+  }
 # Hardware & timing diagnostics
 if [ -e /dev/dahdi/ctl ]; then
   echo "[ASL3-Docker] Detected host /dev/dahdi/ctl timing interface."
@@ -329,10 +417,12 @@ fi
 chown -R asterisk:asterisk /etc/asterisk /var/lib/asterisk /var/log/asterisk /var/run/asterisk /var/spool/asterisk || true
 ${
   cfg.enableAllmon3
-    ? `chown -R allmon3:allmon3 /etc/allmon3 2>/dev/null || chown -R asterisk:asterisk /etc/allmon3 || true
-
-echo "[ASL3-Docker] Starting supervisord (Asterisk + Allmon3 on port ${cfg.allmon3Port})..."
-exec /usr/bin/supervisord -n -c /etc/supervisor/conf.d/asl3.conf
+    ? `chown -R allmon3:allmon3 /etc/allmon3 2>/dev/null || chown -R asterisk:asterisk /etc/allmon3 || true\n`
+    : ''
+}${
+  needsSupervisor
+    ? `echo "[ASL3-Docker] Starting supervisord (Asterisk${cfg.enableAllmon3 ? ` + Allmon3 + Apache2 on :${cfg.allmon3Port}` : ''}${cfg.enableDvswitch ? ' + DVSwitch' : ''})..."
+exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf
 `
     : `echo "[ASL3-Docker] Starting Asterisk in foreground..."
 exec /usr/sbin/asterisk -f -U asterisk -G asterisk -vvvg
@@ -343,18 +433,28 @@ exec /usr/sbin/asterisk -f -U asterisk -G asterisk -vvvg
     path: 'entrypoint.sh',
     language: 'bash',
     executable: true,
-    description: 'Seeds persistent config volumes, sets asterisk permissions, and starts Asterisk/Allmon3.',
+    description: 'Seeds persistent config volumes, links DVSwitch configs, and launches services.',
     content: entrypoint,
   });
 
-  // 4. supervisord.conf (if Allmon3 enabled)
-  if (cfg.enableAllmon3) {
-    const supervisord = `[supervisord]
+  // 4. supervisord.conf (if Allmon3 or DVSwitch enabled)
+  if (needsSupervisor) {
+    const supervisord = `[unix_http_server]
+file=/var/run/supervisor.sock
+chmod=0700
+
+[supervisord]
 nodaemon=true
 user=root
 logfile=/dev/null
 logfile_maxbytes=0
 pidfile=/var/run/supervisord.pid
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
+
+[supervisorctl]
+serverurl=unix:///var/run/supervisor.sock
 
 [program:asterisk]
 command=/usr/sbin/asterisk -f -U asterisk -G asterisk -vvvg
@@ -365,7 +465,9 @@ stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
-
+${
+  cfg.enableAllmon3
+    ? `
 [program:allmon3]
 command=/usr/bin/allmon3
 autostart=true
@@ -378,7 +480,7 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:apache2]
-command=/usr/sbin/apachectl -D FOREGROUND
+command=/usr/sbin/apache2ctl -D FOREGROUND
 autostart=true
 autorestart=true
 priority=30
@@ -387,16 +489,70 @@ stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
-`;
+`
+    : ''
+}${
+  cfg.enableDvswitch
+    ? `
+[program:md380-emu]
+command=/bin/sh -c 'if [ "$(uname -m)" = "x86_64" ] && [ -x /usr/bin/qemu-arm-static ] && [ -x /opt/md380-emu/md380-emu ]; then exec /usr/bin/qemu-arm-static /opt/md380-emu/md380-emu -S 2470; elif [ -x /opt/md380-emu/md380-emu ]; then exec /opt/md380-emu/md380-emu -S 2470; else sleep infinity; fi'
+autostart=true
+autorestart=true
+priority=15
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:mmdvm_bridge]
+command=/opt/MMDVM_Bridge/MMDVM_Bridge /opt/MMDVM_Bridge/MMDVM_Bridge.ini
+directory=/opt/MMDVM_Bridge
+autostart=true
+autorestart=true
+priority=25
+startsecs=3
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:analog_bridge]
+command=/opt/Analog_Bridge/Analog_Bridge /opt/Analog_Bridge/Analog_Bridge.ini
+directory=/opt/Analog_Bridge
+autostart=true
+autorestart=true
+priority=28
+startsecs=3
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+`
+    : ''
+}`;
+
     files.push({
       path: 'supervisord.conf',
       language: 'ini',
-      description: 'Supervises Asterisk, Allmon3 WebSocket backend, and Apache2 HTTP proxy inside Docker.',
+      description: 'Supervises Asterisk, Apache2 + Allmon3, and optional DVSwitch bridges without systemd.',
       content: supervisord,
     });
   }
 
   // 5. config/asterisk/rpt.conf
+  const privateBridgeStanza = needsDualBridgeNode
+    ? `
+; Private USRP bridge node for local DVSwitch (${cfg.dvswitchMode})
+[${bridgeNode}](node-main)
+rxchannel = USRP/${usrpHost}:${cfg.usrpTxPort}:${cfg.usrpRxPort}
+duplex = 0
+hangtime = 0
+althangtime = 0
+holdofftelem = 1
+telemdefault = 0
+`
+    : '';
+
   const rptConf = `; AllStarLink 3 app_rpt configuration
 ; Generated for Node ${node} (${callsign})
 
@@ -410,7 +566,7 @@ idrecording = |i${callsign}
 idtalkover = |i${callsign}
 idtime = 540000
 politeid = 30000
-
+${privateBridgeStanza}
 ; Node telemetry & status reporting
 statpost_program = /usr/bin/wget,-q,--timeout=15,--tries=1,--output-document=/dev/null
 statpost_url = http://stats.allstarlink.org/uhandler.php
@@ -430,7 +586,7 @@ link_functions = functions
 telemetry = telemetry
 morse = morse
 wait_times = wait-times
-startup_macro = *81
+startup_macro = ${needsDualBridgeNode ? `*73${bridgeNode}` : '*81'}
 
 [functions]
 1 = ilink,1       ; Disconnect specified link
@@ -486,14 +642,14 @@ calltermwait = 2000
 
 [nodes]
 ${node} = radio@127.0.0.1:${cfg.iaxPort}/${node},NONE
-
+${needsDualBridgeNode ? `${bridgeNode} = radio@127.0.0.1:${cfg.iaxPort}/${bridgeNode},NONE\n` : ''}
 ; Metadata for ASL node list (${location} · ${freq} MHz · PL ${pl})
 `;
 
   files.push({
     path: 'config/asterisk/rpt.conf',
     language: 'ini',
-    description: `Main app_rpt configuration for node ${node} (${callsign}) using ${cfg.channelDriver}.`,
+    description: `Main app_rpt configuration for node ${node} (${callsign})${needsDualBridgeNode ? ` + private DVSwitch bridge ${bridgeNode}` : ''}.`,
     content: rptConf,
   });
 
@@ -581,7 +737,7 @@ NODE = ${node}
 
 [radio-secure]
 exten => ${node},1,Rpt(${node})
-
+${needsDualBridgeNode ? `exten => ${bridgeNode},1,Rpt(${bridgeNode})\n` : ''}
 [radio-secure-proxy]
 exten => ${node},1,Rpt(${node}|X)
 
@@ -685,14 +841,10 @@ deemphasis = ${cfg.deemphasis ? '1' : '0'}
   }
 
   // 9. config/asterisk/modules.conf
-  const driverModule =
-    cfg.channelDriver === 'simpleusb'
-      ? 'load => chan_simpleusb.so'
-      : cfg.channelDriver === 'usbradio'
-      ? 'load => chan_usbradio.so'
-      : cfg.channelDriver === 'usrp'
-      ? 'load => chan_usrp.so'
-      : '; Headless node: dahdi/pseudo provided by chan_dahdi.so';
+  const driverModules: string[] = [];
+  if (cfg.channelDriver === 'simpleusb') driverModules.push('load => chan_simpleusb.so');
+  if (cfg.channelDriver === 'usbradio') driverModules.push('load => chan_usbradio.so');
+  if (usesUsrp) driverModules.push('load => chan_usrp.so');
 
   const modulesConf = `; Asterisk module loading configuration for ASL3 Docker
 [modules]
@@ -701,7 +853,7 @@ autoload = yes
 ; Explicit core AllStarLink modules
 load => app_rpt.so
 load => chan_iax2.so
-${driverModule}
+${driverModules.length > 0 ? driverModules.join('\n') : '; Headless node: dahdi/pseudo provided by chan_dahdi.so'}
 ${cfg.enableEchoLink ? 'load => chan_echolink.so\n' : 'noload => chan_echolink.so\n'}
 ; Timing source: timerfd operates cleanly inside containers
 load => res_timing_timerfd.so
@@ -717,7 +869,7 @@ noload => pbx_dundi.so
   files.push({
     path: 'config/asterisk/modules.conf',
     language: 'ini',
-    description: 'Loads app_rpt, chosen radio channel driver, and container-safe timing modules.',
+    description: 'Loads app_rpt, radio/USRP channel drivers, and container-safe timing modules.',
     content: modulesConf,
   });
 
@@ -788,16 +940,194 @@ host = 127.0.0.1
 port = 5038
 user = admin
 pass = ${amiSecret}
-`;
+${
+  needsDualBridgeNode
+    ? `
+[${bridgeNode}]
+host = 127.0.0.1
+port = 5038
+user = admin
+pass = ${amiSecret}
+`
+    : ''
+}`;
     files.push({
       path: 'config/allmon3/allmon3.ini',
       language: 'ini',
-      description: `Allmon3 AMI node profile for ${node} (default login: ${allmonUser}).`,
+      description: `Allmon3 AMI node profile served via Apache2 on port ${cfg.allmon3Port} (user: ${allmonUser}).`,
       content: allmonIni,
     });
   }
 
-  // 13. scripts/host-dahdi-setup.sh
+  // 13. Conditional DVSwitch configuration files
+  if (cfg.enableDvswitch) {
+    const analogBridgeIni = `; Analog_Bridge configuration for AllStarLink 3 <-> DVSwitch (${cfg.dvswitchMode})
+[GENERAL]
+logLevel = 2
+subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
+exportMetadata = true
+transferRootDir = /tmp
+decoderFallBack = true
+useEmulator = true
+emulatorAddress = 127.0.0.1:2470
+pcmPort = 2222
+
+[AMBE_AUDIO]
+address = 127.0.0.1
+txPort = 31103
+rxPort = 31100
+ambeMode = ${cfg.dvswitchMode}
+minTxTimeMS = 2500
+gatewayDmrId = ${dmrId}
+repeaterID = ${dmrId}01
+txTg = ${talkgroup}
+txTs = 2
+colorCode = 1
+
+[USRP]
+address = ${usrpHost}
+txPort = ${cfg.usrpRxPort}       ; Sends audio TO Asterisk chan_usrp listen port
+rxPort = ${cfg.usrpTxPort}       ; Receives audio FROM Asterisk chan_usrp tx port
+usrpAudio = AUDIO_USE_GAIN
+usrpGain = 2.50
+usrpAgc = -20,10,100
+tlvAudio = AUDIO_USE_GAIN
+tlvGain = 0.35
+
+[MACROS]
+`;
+
+    files.push({
+      path: 'config/dvswitch/Analog_Bridge.ini',
+      language: 'ini',
+      description: `Bridges Asterisk USRP (${cfg.usrpTxPort}/${cfg.usrpRxPort}) to MMDVM_Bridge AMBE (${cfg.dvswitchMode}).`,
+      content: analogBridgeIni,
+    });
+
+    const mmdvmBridgeIni = `; MMDVM_Bridge configuration for ${cfg.dvswitchMode}
+[General]
+Callsign=${callsign}
+Id=${dmrId}
+Timeout=180
+Duplex=0
+
+[Info]
+RXFrequency=${freq.replace('.', '')}0000
+TXFrequency=${freq.replace('.', '')}0000
+Power=1
+Latitude=0.0
+Longitude=0.0
+Height=0
+Location=${location}
+Description=ASL3 Docker DVSwitch Bridge
+URL=https://www.qrz.com/db/${callsign}
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=MMDVM_Bridge
+
+[DMR]
+Enable=${cfg.dvswitchMode === 'DMR' ? '1' : '0'}
+ColorCode=1
+EmbeddedLCOnly=1
+DumpTAData=1
+
+[DMR Network]
+Enable=${cfg.dvswitchMode === 'DMR' ? '1' : '0'}
+Address=${dmrServer}
+Port=${cfg.dvswitchServerPort}
+Jitter=360
+Local=62032
+Password=${dmrPassword}
+Slot1=0
+Slot2=1
+ModeHang=10
+Options=
+
+[System Fusion]
+Enable=${cfg.dvswitchMode === 'YSF' ? '1' : '0'}
+
+[System Fusion Network]
+Enable=${cfg.dvswitchMode === 'YSF' ? '1' : '0'}
+LocalAddress=127.0.0.1
+LocalPort=3200
+GatewayAddress=127.0.0.1
+GatewayPort=4200
+
+[P25]
+Enable=${cfg.dvswitchMode === 'P25' ? '1' : '0'}
+
+[P25 Network]
+Enable=${cfg.dvswitchMode === 'P25' ? '1' : '0'}
+GatewayAddress=127.0.0.1
+GatewayPort=42020
+LocalPort=32010
+
+[NXDN]
+Enable=${cfg.dvswitchMode === 'NXDN' ? '1' : '0'}
+
+[NXDN Network]
+Enable=${cfg.dvswitchMode === 'NXDN' ? '1' : '0'}
+GatewayAddress=127.0.0.1
+GatewayPort=14021
+LocalPort=14020
+
+[D-Star]
+Enable=${cfg.dvswitchMode === 'DStar' ? '1' : '0'}
+
+[D-Star Network]
+Enable=${cfg.dvswitchMode === 'DStar' ? '1' : '0'}
+GatewayAddress=127.0.0.1
+GatewayPort=20010
+LocalPort=20011
+`;
+
+    files.push({
+      path: 'config/dvswitch/MMDVM_Bridge.ini',
+      language: 'ini',
+      description: `Connects DVSwitch to ${cfg.dvswitchMode} network (${dmrServer}:${cfg.dvswitchServerPort}).`,
+      content: mmdvmBridgeIni,
+    });
+
+    const dvswitchIni = `; DVSwitch.ini TLV port mapping between MMDVM_Bridge and Analog_Bridge
+[DMR]
+Address = 127.0.0.1
+TXPort = 31100
+RXPort = 31103
+Slot = 2
+
+[YSF]
+Address = 127.0.0.1
+TXPort = 31100
+RXPort = 31103
+
+[P25]
+Address = 127.0.0.1
+TXPort = 31100
+RXPort = 31103
+
+[NXDN]
+Address = 127.0.0.1
+TXPort = 31100
+RXPort = 31103
+
+[DSTAR]
+Address = 127.0.0.1
+TXPort = 31100
+RXPort = 31103
+`;
+
+    files.push({
+      path: 'config/dvswitch/DVSwitch.ini',
+      language: 'ini',
+      description: 'Cross-maps TLV audio ports 31100/31103 between MMDVM_Bridge and Analog_Bridge.',
+      content: dvswitchIni,
+    });
+  }
+
+  // 14. scripts/host-dahdi-setup.sh
   const hostSetupScript = `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -854,23 +1184,24 @@ ls -la /dev/dahdi/ctl || true
     content: hostSetupScript,
   });
 
-  // 14. README.md
+  // 15. README.md
   const readme = `# AllStarLink 3 (ASL3) Docker Node — ${node} (${callsign})
 
-This bundle runs **AllStarLink 3 (Asterisk + app_rpt)** inside a Debian 12 Docker container using the official \`repo.allstarlink.org\` packages.
+This bundle runs **AllStarLink 3 (Asterisk + app_rpt)** inside a clean Debian 12 Docker container using the official \`repo.allstarlink.org\` packages${cfg.enableAllmon3 ? `, with **Apache2** serving **Allmon3** on port \`${cfg.allmon3Port}\`` : ''}${cfg.enableDvswitch ? `, plus **DVSwitch Server** (\`Analog_Bridge\` + \`MMDVM_Bridge\`) configured for **${cfg.dvswitchMode}**` : ''}.
 
 ## Profile Summary
 
-- **Node**: \`${node}\` (${callsign})
+- **Node**: \`${node}\` (${callsign})${needsDualBridgeNode ? ` + Private DVSwitch Bridge Node \`${bridgeNode}\`` : ''}
 - **Channel Driver**: \`${cfg.channelDriver}\` (\`duplex = ${cfg.duplex}\`)
 - **Network Mode**: \`${cfg.networkMode}\` (IAX2 UDP \`${cfg.iaxPort}\`)
-- **Allmon3 Dashboard**: ${cfg.enableAllmon3 ? `Enabled on port \`${cfg.allmon3Port}\`` : 'Disabled'}
+- **Allmon3 + Apache2**: ${cfg.enableAllmon3 ? `Enabled on port \`${cfg.allmon3Port}\` (\`http://<host-ip>:${cfg.allmon3Port}/allmon3/\`)` : 'Disabled'}
+- **DVSwitch Server**: ${cfg.enableDvswitch ? `Enabled (${cfg.dvswitchMode} · DMR ID \`${dmrId}\` · TG \`${talkgroup}\`)` : 'Disabled'}
 - **Host DAHDI Timing**: ${cfg.useHostDahdi ? 'Enabled (`/dev/dahdi`)' : 'Disabled (`res_timing_timerfd`)'}
 
-## Quick Start
+## Clean Docker Quick Start
 
-1. **Extract & inspect secrets**
-   Update \`YOUR_ASL_NODE_PASSWORD\` in \`config/asterisk/iax.conf\` if you have not already set it.
+1. **Extract & configure secrets**
+   Unzip this folder on your Linux Docker host and verify \`config/asterisk/iax.conf\` has your AllStarLink portal node password${cfg.enableDvswitch ? ` (and \`config/dvswitch/MMDVM_Bridge.ini\` has your ${cfg.dvswitchMode} password)` : ''}.
 
 2. **Prepare the Linux Docker Host** ${cfg.useHostDahdi || isUsb ? '(Required for DAHDI / USB audio)' : '(Optional)'}
    \`\`\`bash
@@ -883,67 +1214,40 @@ This bundle runs **AllStarLink 3 (Asterisk + app_rpt)** inside a Debian 12 Docke
    docker compose up -d --build
    \`\`\`
 
-4. **Verify Node Registration & Audio**
+4. **Verify Node Registration & Services**
    \`\`\`bash
-   docker exec -it asl3-node-${node} asterisk -rvvv
+   docker exec -it asl3-node-${node} asterisk -rx "iax2 show registry"
    \`\`\`
-   Inside the Asterisk CLI:
-   \`\`\`
-   iax2 show registry
-   rpt showvars ${node}
-   ${cfg.channelDriver === 'simpleusb' ? 'susb tune' : ''}
-   \`\`\`
-
 ${
   cfg.enableAllmon3
-    ? `5. **Open Allmon3 Dashboard**
-   Browse to \`http://<your-docker-host-ip>:${cfg.allmon3Port}\` and create your login user inside the container:
+    ? `
+5. **Create Allmon3 Login & Open Dashboard**
    \`\`\`bash
    docker exec -it asl3-node-${node} allmon3-passwd ${allmonUser}
    \`\`\`
+   Open \`http://<your-docker-host-ip>:${cfg.allmon3Port}/allmon3/\` in your browser.
 `
     : ''
-}
-## Important Docker Notes
+}${
+    cfg.enableDvswitch
+      ? `
+6. **Tune / Change DVSwitch Talkgroups Live**
+   Configs persist under \`./data/dvswitch/\`. You can also run \`dvswitch.sh\` inside the container:
+   \`\`\`bash
+   docker exec -it asl3-node-${node} /opt/MMDVM_Bridge/dvswitch.sh tune ${talkgroup}
+   \`\`\`
+`
+      : ''
+  }
+## Deploying with Dockhand (Optional)
 
-- **Kernel Modules**: Containers share the host kernel, so \`dahdi\` must be loaded on the host (handled by \`scripts/host-dahdi-setup.sh\`).
-- **Config Persistence**: On first boot, \`entrypoint.sh\` copies \`config/asterisk/*\` into \`./data/asterisk\`. Subsequent edits inside \`./data/asterisk\` persist across container rebuilds.
-- **Port Forwarding**: If using \`bridge\` mode behind NAT, forward UDP \`${cfg.iaxPort}\` to your Docker host so other AllStarLink nodes can initiate connections to you.
-
-## Deploying with Dockhand
-
-Dockhand stores its stacks inside \`/app/data/stacks/<environment>/<stack>\` by default, so it **cannot** see \`/opt/stacks\` unless you explicitly add \`STACKS_DIR=/opt/stacks\` and bind-mount \`/opt/stacks:/opt/stacks\` on the Dockhand container itself.
-
-Choose one of these three approaches:
-
-1. **Mount \`/opt/stacks\` in Dockhand (Recommended for local builds)**
-   - In your Dockhand \`docker-compose.yml\`, add:
-     \`\`\`yaml
-     environment:
-       - STACKS_DIR=/opt/stacks
-     volumes:
-       - /opt/stacks:/opt/stacks
-     \`\`\`
-   - Recreate Dockhand, extract this ZIP to \`/opt/stacks/allstarlink-docker-${node}\`, open **Stacks** in Dockhand, turn **Build images on deploy (\`--build\`)** **On**, and deploy.
-2. **Pre-build once on host & paste YAML into Dockhand (Zero changes to Dockhand)**
-   - Extract this ZIP anywhere on your host (e.g. \`~/allstarlink-docker-${node}\`) and run:
-     \`\`\`bash
-     docker build -t asl3-local:latest .
-     \`\`\`
-   - In Dockhand **Stacks -> Add Stack**, paste \`docker-compose.yml\`, replace \`build: ...\` with \`image: asl3-local:latest\`, and use absolute host paths for \`volumes:\`.
-3. **Git-Backed Stack**
-   - Push this folder to a private GitHub or Gitea repository, add it via **Stacks -> Add Stack -> Git**, and enable **Build images on deploy**.
-
-### Opening Allmon3
-
-Allmon3 runs as a backend daemon (\`allmon3\`) proxied by **Apache2** on port \`${cfg.allmon3Port}\`. Browse to:
-\`http://<your-docker-host-ip>:${cfg.allmon3Port}/allmon3/\`
+Dockhand stores stacks inside \`/app/data/stacks/\` by default and cannot see \`/opt/stacks\` unless you add \`-e STACKS_DIR=/opt/stacks\` and \`-v /opt/stacks:/opt/stacks\` to Dockhand. Alternatively, run \`docker build -t asl3-local:latest .\` once in this folder and paste \`docker-compose.yml\` into Dockhand replacing \`build: ...\` with \`image: asl3-local:latest\`.
 `;
 
   files.push({
     path: 'README.md',
     language: 'markdown',
-    description: 'Step-by-step build, Dockhand stack setup, and Asterisk CLI verification guide.',
+    description: 'Clean Docker build, Apache2 Allmon3, DVSwitch, and optional Dockhand deployment guide.',
     content: readme,
   });
 

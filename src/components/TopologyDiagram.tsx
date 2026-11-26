@@ -21,11 +21,17 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
     ? '/dev/dahdi/ctl (Host Kernel)'
     : 'res_timing_timerfd (Userspace)';
 
+  const supervisorServices = [
+    'asterisk',
+    ...(config.enableAllmon3 ? ['allmon3', 'apache2'] : []),
+    ...(config.enableDvswitch ? ['analog_bridge', 'mmdvm_bridge'] : []),
+  ].join(' · ');
+
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-5">
         <h2 className="font-display text-base font-semibold text-slate-900">
-          Container & Kernel Architecture
+          Container &amp; Kernel Architecture
         </h2>
         <span className="text-xs text-slate-500 font-mono tabular-nums">
           Node {config.nodeNumber || '59999'} · {config.networkMode} network · {config.targetArch}
@@ -40,7 +46,7 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
               01. Linux Docker Host
             </div>
             <div className="font-display text-sm font-semibold text-slate-900 mb-3">
-              Kernel & Physical I/O
+              Kernel &amp; Persistent Volumes
             </div>
             <ul className="space-y-2 text-xs text-slate-700 font-mono">
               <li className="flex items-center justify-between gap-2 py-1 border-b border-slate-200/80">
@@ -54,8 +60,10 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
                 </span>
               </li>
               <li className="flex items-center justify-between gap-2 py-1">
-                <span>Storage</span>
-                <span className="text-slate-900">./data/asterisk</span>
+                <span>Config Data</span>
+                <span className="text-slate-900 truncate">
+                  ./data/{config.enableDvswitch ? 'asterisk + dvswitch' : 'asterisk'}
+                </span>
               </li>
             </ul>
           </div>
@@ -75,26 +83,30 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
             </div>
             <ul className="space-y-2 text-xs text-slate-700 font-mono">
               <li className="flex items-center justify-between gap-2 py-1 border-b border-blue-200/60">
-                <span>Core</span>
-                <span className="text-slate-900">asterisk + app_rpt</span>
-              </li>
-              <li className="flex items-center justify-between gap-2 py-1 border-b border-blue-200/60">
                 <span>Channel</span>
                 <span className="text-slate-900 truncate">{driverLabel}</span>
               </li>
-              <li className="flex items-center justify-between gap-2 py-1">
-                <span>Web UI</span>
+              <li className="flex items-center justify-between gap-2 py-1 border-b border-blue-200/60">
+                <span>Apache2 UI</span>
                 <span className="text-slate-900">
                   {config.enableAllmon3
-                    ? `allmon3 (:${config.allmon3Port}/tcp)`
+                    ? `:${config.allmon3Port}/allmon3/`
+                    : 'Disabled'}
+                </span>
+              </li>
+              <li className="flex items-center justify-between gap-2 py-1">
+                <span>DVSwitch</span>
+                <span className="text-slate-900">
+                  {config.enableDvswitch
+                    ? `${config.dvswitchMode} (TG ${config.dvswitchTalkgroup})`
                     : 'Disabled'}
                 </span>
               </li>
             </ul>
           </div>
           <p className="mt-3 text-xs text-slate-600 leading-relaxed">
-            Supervised by {config.enableAllmon3 ? 'supervisord' : 'entrypoint.sh'} with{' '}
-            <code className="font-mono text-slate-800">SYS_NICE</code> real-time audio priority.
+            Runs <span className="font-mono text-slate-800">{supervisorServices}</span> with{' '}
+            <code className="font-mono text-slate-800">SYS_NICE</code> priority.
           </p>
         </div>
 
@@ -105,7 +117,7 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
               03. External Endpoints
             </div>
             <div className="font-display text-sm font-semibold text-slate-900 mb-3">
-              AllStarLink & Bridges
+              AllStarLink &amp; Digital Masters
             </div>
             <ul className="space-y-2 text-xs text-slate-700 font-mono tabular-nums">
               <li className="flex items-center justify-between gap-2 py-1 border-b border-slate-200/80">
@@ -113,16 +125,18 @@ export function TopologyDiagram({ config }: TopologyDiagramProps) {
                 <span className="text-slate-900">UDP {config.iaxPort}</span>
               </li>
               <li className="flex items-center justify-between gap-2 py-1 border-b border-slate-200/80">
-                <span>EchoLink</span>
+                <span>Web Access</span>
                 <span className="text-slate-900">
-                  {config.enableEchoLink ? 'UDP 5198-5199, TCP 5200' : 'Disabled'}
+                  {config.enableAllmon3 ? `HTTP ${config.allmon3Port}/tcp` : 'Disabled'}
                 </span>
               </li>
               <li className="flex items-center justify-between gap-2 py-1">
-                <span>USRP Bridge</span>
-                <span className="text-slate-900">
-                  {config.channelDriver === 'usrp'
-                    ? `UDP ${config.usrpRxPort}/${config.usrpTxPort}`
+                <span>Digital Link</span>
+                <span className="text-slate-900 truncate">
+                  {config.enableDvswitch
+                    ? `${config.dvswitchServerHost}:${config.dvswitchServerPort}`
+                    : config.channelDriver === 'usrp'
+                    ? `USRP ${config.usrpRxPort}/${config.usrpTxPort}`
                     : 'Disabled'}
                 </span>
               </li>

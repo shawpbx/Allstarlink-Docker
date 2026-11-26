@@ -13,9 +13,9 @@ export function PreflightPanel({ checks, config, fileCount }: PreflightPanelProp
 
   const exposedPorts = [
     `${config.iaxPort}/udp (IAX2)`,
-    ...(config.enableAllmon3 ? [`${config.allmon3Port}/tcp (Allmon3)`] : []),
+    ...(config.enableAllmon3 ? [`${config.allmon3Port}/tcp (Apache2 + Allmon3)`] : []),
     ...(config.enableEchoLink ? ['5198-5199/udp, 5200/tcp (EchoLink)'] : []),
-    ...(config.channelDriver === 'usrp'
+    ...(config.channelDriver === 'usrp' && !config.enableDvswitch
       ? [`${config.usrpRxPort}/udp, ${config.usrpTxPort}/udp (USRP)`]
       : []),
   ];
@@ -106,6 +106,9 @@ export function PreflightPanel({ checks, config, fileCount }: PreflightPanelProp
           <div className="font-mono text-slate-600 space-y-0.5">
             <div>./data/asterisk → /etc/asterisk</div>
             {config.enableAllmon3 && <div>./data/allmon3 → /etc/allmon3</div>}
+            {config.enableDvswitch && (
+              <div>./data/dvswitch → /opt/dvswitch-config</div>
+            )}
             <div>./logs → /var/log/asterisk</div>
           </div>
         </div>

@@ -15,10 +15,10 @@ interface CommandStep {
   command: string;
 }
 
-type DeployMethod = 'dockhand' | 'cli';
+type DeployMethod = 'cli' | 'dockhand';
 
 export function HostSetupGuide({ config }: HostSetupGuideProps) {
-  const [deployMethod, setDeployMethod] = useState<DeployMethod>('dockhand');
+  const [deployMethod, setDeployMethod] = useState<DeployMethod>('cli');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const node = config.nodeNumber.trim() || '59999';
   const user = config.allmon3User.trim() || 'admin';
@@ -31,9 +31,9 @@ export function HostSetupGuide({ config }: HostSetupGuideProps) {
     {
       id: 'cli-extract',
       step: '01',
-      title: 'Extract the bundle and set script permissions',
+      title: 'Clean install folder & extract the bundle',
       explanation:
-        'Unzip the downloaded archive on your Linux Docker host (x86_64 server, Mini PC, or Raspberry Pi 4/5).',
+        'Unzip the archive into a fresh directory on your Linux Docker host (x86_64 server, Mini PC, or Raspberry Pi 4/5).',
       codeLabel: 'bash',
       command: `unzip allstarlink-docker-${node}.zip\ncd allstarlink-docker-${node}\nchmod +x entrypoint.sh scripts/host-dahdi-setup.sh`,
     },
@@ -53,22 +53,30 @@ export function HostSetupGuide({ config }: HostSetupGuideProps) {
     {
       id: 'cli-compose-up',
       step: needsHostPrep ? '03' : '02',
-      title: 'Build the ASL3 image and launch the container',
+      title: 'Build & start ASL3, Apache2 + Allmon3, and optional DVSwitch',
       explanation:
-        'Builds Debian 12 with official repo.allstarlink.org packages and persists your Asterisk configs under ./data/asterisk.',
+        'Builds Debian 12 with official ASL3 packages, Apache2 serving Allmon3 on port ' +
+        config.allmon3Port +
+        (config.enableDvswitch ? ', and DVSwitch Server.' : '.'),
       codeLabel: 'bash',
       command: `docker compose up -d --build\ndocker compose logs -f`,
     },
     {
       id: 'cli-verify',
       step: needsHostPrep ? '04' : '03',
-      title: 'Verify IAX2 registration & configure Allmon3 login',
+      title: 'Set Allmon3 login & verify services',
       explanation:
-        'Attach to the live Asterisk CLI inside the container to confirm your node registered with register.allstarlink.org.',
+        `Open http://<host-ip>:${config.allmon3Port}/allmon3/ after creating your Allmon3 user. Check Asterisk IAX2 registration${
+          config.enableDvswitch ? ' and DVSwitch bridge status' : ''
+        }:`,
       codeLabel: 'bash',
       command: `docker exec -it asl3-node-${node} asterisk -rx "iax2 show registry"${
         config.enableAllmon3
           ? `\ndocker exec -it asl3-node-${node} allmon3-passwd ${user}`
+          : ''
+      }${
+        config.enableDvswitch
+          ? `\ndocker exec -it asl3-node-${node} /opt/MMDVM_Bridge/dvswitch.sh show`
           : ''
       }${
         config.channelDriver === 'simpleusb'
@@ -111,19 +119,27 @@ export function HostSetupGuide({ config }: HostSetupGuideProps) {
     {
       id: 'dh-exec',
       step: '04',
-      title: 'Verify registration & open Allmon3',
+      title: 'Run commands inside the container (not on the host)',
       explanation:
-        `In Dockhand, enable "Build images on deploy" (--build) if building from /opt/stacks. After start, open Allmon3 at http://<host-ip>:${config.allmon3Port}/allmon3/ and run:`,
-      codeLabel: 'Container Terminal / Exec',
-      command: `asterisk -rx "iax2 show registry"${
-        config.enableAllmon3 ? `\nallmon3-passwd ${user}` : ''
+        `Asterisk and Allmon3 live inside the container. Open Containers → asl3-node-${node} → Terminal in Dockhand (or prefix with docker exec from host SSH), then open http://<host-ip>:${config.allmon3Port}/allmon3/:`,
+      codeLabel: 'Host SSH (or omit docker exec inside Dockhand Terminal)',
+      command: `docker exec -it asl3-node-${node} asterisk -rx "iax2 show registry"${
+        config.enableAllmon3
+          ? `\ndocker exec -it asl3-node-${node} allmon3-passwd ${user}`
+          : ''
       }${
-        config.channelDriver === 'simpleusb' ? `\nsimpleusb-tune-menu` : ''
+        config.enableDvswitch
+          ? `\ndocker exec -it asl3-node-${node} /opt/MMDVM_Bridge/dvswitch.sh show`
+          : ''
+      }${
+        config.channelDriver === 'simpleusb'
+          ? `\ndocker exec -it asl3-node-${node} simpleusb-tune-menu`
+          : ''
       }`,
     },
   ];
 
-  const steps = deployMethod === 'dockhand' ? dockhandSteps : cliSteps;
+  const steps = deployMethod === 'cli' ? cliSteps : dockhandSteps;
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -143,12 +159,24 @@ export function HostSetupGuide({ config }: HostSetupGuideProps) {
             Host Preparation &amp; Deployment
           </h3>
           <p className="text-sm text-slate-600 mt-1">
-            Switch between <strong>Dockhand UI</strong> and <strong>Docker CLI</strong> for exact commands tailored to node{' '}
-            <span className="font-mono text-slate-800">{node}</span>.
+            Clean Docker install with Apache2 + Allmon3 on port{' '}
+            <span className="font-mono text-slate-800 tabular-nums">{config.allmon3Port}</span>
+            {config.enableDvswitch ? ' and DVSwitch Server' : ''}. Switch tabs for Dockhand instructions.
           </p>
         </div>
 
         <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start shrink-0">
+          <button
+            type="button"
+            onClick={() => setDeployMethod('cli')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              deployMethod === 'cli'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Clean Docker CLI
+          </button>
           <button
             type="button"
             onClick={() => setDeployMethod('dockhand')}
@@ -159,17 +187,6 @@ export function HostSetupGuide({ config }: HostSetupGuideProps) {
             }`}
           >
             Dockhand UI
-          </button>
-          <button
-            type="button"
-            onClick={() => setDeployMethod('cli')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              deployMethod === 'cli'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Docker CLI
           </button>
         </div>
       </div>

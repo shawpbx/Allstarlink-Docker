@@ -20,6 +20,8 @@ export type CarrierFrom = 'usbinvert' | 'usb' | 'dsp' | 'vox' | 'no';
 
 export type CtcssFrom = 'no' | 'usbinvert' | 'usb' | 'dsp';
 
+export type DvswitchMode = 'DMR' | 'YSF' | 'P25' | 'NXDN' | 'DStar';
+
 export interface AslConfig {
   profileId: DeploymentProfileId;
   nodeNumber: string;
@@ -50,6 +52,14 @@ export interface AslConfig {
   echoLinkPassword: string;
   echoLinkNode: string;
   echoLinkEmail: string;
+  enableDvswitch: boolean;
+  dvswitchBridgeNode: string;
+  dvswitchMode: DvswitchMode;
+  dvswitchDmrId: string;
+  dvswitchTalkgroup: string;
+  dvswitchServerHost: string;
+  dvswitchServerPort: number;
+  dvswitchPassword: string;
   usrpHost: string;
   usrpTxPort: number;
   usrpRxPort: number;

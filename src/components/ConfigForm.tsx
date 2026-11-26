@@ -431,10 +431,10 @@ export function ConfigForm({ config, onChange }: ConfigFormProps) {
       <section className="p-5 sm:p-6">
         <div className="mb-4">
           <h3 className="font-display text-base font-semibold text-slate-900">
-            04. Allmon3 Dashboard & EchoLink Bridge
+            04. Apache2 + Allmon3, DVSwitch &amp; EchoLink
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Optional web management dashboard and EchoLink gateway module inside the container.
+            Optional web dashboard (Apache2 reverse proxy), DVSwitch digital bridge, and EchoLink gateway inside the container.
           </p>
         </div>
 
@@ -447,7 +447,7 @@ export function ConfigForm({ config, onChange }: ConfigFormProps) {
                 onChange={(e) => onChange('enableAllmon3', e.target.checked)}
                 className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
               />
-              <span>Include Allmon3 Web Dashboard (supervisord)</span>
+              <span>Include Allmon3 Web Dashboard (Apache2 + supervisord)</span>
             </label>
             <span className="text-xs font-mono text-slate-500 tabular-nums">
               Port {config.allmon3Port}/tcp
@@ -458,7 +458,7 @@ export function ConfigForm({ config, onChange }: ConfigFormProps) {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label htmlFor="allmon3Port" className={labelBase}>
-                  Allmon3 HTTP Port
+                  Apache2 / Allmon3 HTTP Port
                 </label>
                 <input
                   id="allmon3Port"
@@ -497,7 +497,139 @@ export function ConfigForm({ config, onChange }: ConfigFormProps) {
             </div>
           )}
 
-          <div className="pt-2 border-t border-slate-100">
+          {/* DVSwitch Server */}
+          <div className="pt-3 border-t border-slate-100">
+            <div className="flex items-center justify-between gap-4 mb-3">
+              <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.enableDvswitch}
+                  onChange={(e) => onChange('enableDvswitch', e.target.checked)}
+                  className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>Install &amp; Configure DVSwitch Server (Analog_Bridge + MMDVM_Bridge)</span>
+              </label>
+              <span className="text-xs font-mono text-slate-500 tabular-nums">
+                USRP {config.usrpRxPort}/{config.usrpTxPort}
+              </span>
+            </div>
+
+            {config.enableDvswitch && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label htmlFor="dvswitchMode" className={labelBase}>
+                    Digital Voice Mode
+                  </label>
+                  <select
+                    id="dvswitchMode"
+                    value={config.dvswitchMode}
+                    onChange={(e) =>
+                      onChange('dvswitchMode', e.target.value as AslConfig['dvswitchMode'])
+                    }
+                    className={inputBase}
+                  >
+                    <option value="DMR">DMR (BrandMeister / TGIF / FreeDMR)</option>
+                    <option value="YSF">YSF (System Fusion)</option>
+                    <option value="P25">P25</option>
+                    <option value="NXDN">NXDN</option>
+                    <option value="DStar">D-Star</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="dvswitchDmrId" className={labelBase}>
+                    DMR / CCS7 ID
+                  </label>
+                  <input
+                    id="dvswitchDmrId"
+                    type="text"
+                    inputMode="numeric"
+                    value={config.dvswitchDmrId}
+                    onChange={(e) => onChange('dvswitchDmrId', e.target.value)}
+                    className={`${inputBase} font-mono tabular-nums`}
+                    placeholder="3100001"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="dvswitchTalkgroup" className={labelBase}>
+                    Default Talkgroup (TG)
+                  </label>
+                  <input
+                    id="dvswitchTalkgroup"
+                    type="text"
+                    inputMode="numeric"
+                    value={config.dvswitchTalkgroup}
+                    onChange={(e) => onChange('dvswitchTalkgroup', e.target.value)}
+                    className={`${inputBase} font-mono tabular-nums`}
+                    placeholder="3100"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="dvswitchServerHost" className={labelBase}>
+                    DMR Master Host
+                  </label>
+                  <input
+                    id="dvswitchServerHost"
+                    type="text"
+                    value={config.dvswitchServerHost}
+                    onChange={(e) => onChange('dvswitchServerHost', e.target.value)}
+                    className={`${inputBase} font-mono`}
+                    placeholder="3103.master.brandmeister.network"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="dvswitchServerPort" className={labelBase}>
+                    Master UDP Port
+                  </label>
+                  <input
+                    id="dvswitchServerPort"
+                    type="number"
+                    value={config.dvswitchServerPort}
+                    onChange={(e) =>
+                      onChange('dvswitchServerPort', Number(e.target.value) || 62031)
+                    }
+                    className={`${inputBase} font-mono tabular-nums`}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="dvswitchPassword" className={labelBase}>
+                    Hotspot Security Password
+                  </label>
+                  <input
+                    id="dvswitchPassword"
+                    type="text"
+                    value={config.dvswitchPassword}
+                    onChange={(e) => onChange('dvswitchPassword', e.target.value)}
+                    className={`${inputBase} font-mono`}
+                    placeholder="BrandMeister hotspot password"
+                  />
+                </div>
+
+                {config.channelDriver !== 'usrp' && (
+                  <div>
+                    <label htmlFor="dvswitchBridgeNode" className={labelBase}>
+                      Private ASL Bridge Node #
+                    </label>
+                    <input
+                      id="dvswitchBridgeNode"
+                      type="text"
+                      inputMode="numeric"
+                      value={config.dvswitchBridgeNode}
+                      onChange={(e) => onChange('dvswitchBridgeNode', e.target.value)}
+                      className={`${inputBase} font-mono tabular-nums`}
+                      placeholder="1999"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="pt-3 border-t border-slate-100">
             <div className="flex items-center justify-between gap-4 mb-3">
               <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
                 <input
