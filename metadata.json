@@ -1,0 +1,8 @@
+{
+  "name": "AllStarLink Docker Workbench",
+  "description": "Configure, inspect, and export a production-ready AllStarLink 3 (Asterisk app_rpt) Docker container setup for USB radio nodes, cloud hubs, and DVSwitch bridges.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
