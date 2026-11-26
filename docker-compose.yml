@@ -1,0 +1,9 @@
+services:
+  asl-workbench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: asl-workbench
+    restart: unless-stopped
+    ports:
+      - "3080:80"
